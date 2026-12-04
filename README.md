@@ -10,6 +10,7 @@ Written because Flameshot (14) asks which monitor to use instead of spanning the
 |---|---|
 | drag | select a rectangle (drag again to redo) |
 | click | select the window under the cursor |
+| Ctrl+click | add or remove a window; several windows are captured on their own, with the rest of their bounding box transparent |
 | Shift+click, or `m` | select the monitor under the cursor |
 | Print, Super+Shift+S, or `a` | select all monitors |
 | Ctrl+C / Enter | copy the selection to the clipboard (everything if nothing is selected) |
@@ -74,6 +75,7 @@ No `for_window` rules are needed: snip opens as an override-redirect popup that 
 - The screen is captured before the overlay is drawn, so menus and tooltips that close on focus loss are still in the shot.
 - If another program holds the keyboard grab (e.g. a lock screen), snip shows a notification and exits instead of leaving a frozen overlay.
 - Tabbed/stacked containers: only the visible tab counts as a window. Floating windows take priority over tiled ones.
+- Multi-window captures (Ctrl+click) are RGBA PNGs. Pixels outside the chosen windows are erased (transparent black), not just hidden, so nothing from the gaps ends up in the file. Apps that don't support transparency show the gaps as black or white.
 - Wayland is not supported.
 
 ## License

@@ -3,6 +3,7 @@
 
   drag            select a rectangle (drag again to redo)
   click           select the window under the cursor
+  Ctrl+click      add/remove a window: captures just those windows, the rest transparent
   Shift+click, m  select the monitor under the cursor
   Print, Super+Shift+S, a
                   select all monitors
@@ -198,17 +199,45 @@ def contains(r, x, y):
     return r[0] <= x < r[0] + r[2] and r[1] <= y < r[1] + r[3]
 
 
+def bbox(rects):
+    x0, y0 = min(r[0] for r in rects), min(r[1] for r in rects)
+    x1, y1 = max(r[0] + r[2] for r in rects), max(r[1] + r[3] for r in rects)
+    return x0, y0, x1 - x0, y1 - y0
+
+
+def clip(r, W, H):
+    """r limited to the screen, or None if nothing is left."""
+    x0, y0 = max(0, int(r[0])), max(0, int(r[1]))
+    x1, y1 = min(W, int(r[0] + r[2])), min(H, int(r[1] + r[3]))
+    return (x0, y0, x1 - x0, y1 - y0) if x1 > x0 and y1 > y0 else None
+
+
 # ---- PNG ----------------------------------------------------------------------
-def png_from_bgrx(bgrx, w, h):
-    rgb = bytearray(w * h * 3)
-    rgb[0::3], rgb[1::3], rgb[2::3] = bgrx[2::4], bgrx[1::4], bgrx[0::4]
-    stride = w * 3
+def png_from_bgrx(bgrx, w, h, keep=None):
+    """PNG from BGRX pixels. With keep (rects relative to the image), everything outside
+    them is written as transparent black, so no pixels from there end up in the file."""
+    if keep is None:
+        px, rgb = 3, bytearray(w * h * 3)
+        rgb[0::3], rgb[1::3], rgb[2::3] = bgrx[2::4], bgrx[1::4], bgrx[0::4]
+        color_type = 2
+    else:
+        full = bytearray(w * h * 4)
+        full[0::4], full[1::4], full[2::4] = bgrx[2::4], bgrx[1::4], bgrx[0::4]
+        full[3::4] = b"\xff" * (w * h)
+        px, rgb = 4, bytearray(w * h * 4)
+        for kx, ky, kw, kh in keep:
+            for r in range(ky, ky + kh):
+                o = (r * w + kx) * 4
+                rgb[o:o + kw * 4] = full[o:o + kw * 4]
+        color_type = 6
+    stride = w * px
     raw = b"".join(b"\0" + rgb[i * stride:(i + 1) * stride] for i in range(h))
 
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
 
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, color_type, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
 
 
@@ -315,7 +344,7 @@ class Snip:
         X.XMapRaised(d, self.win)
         X.XSync(d, 0)
 
-        self.sel = None        # (x, y, w, h)
+        self.sel = []          # selected rects (x, y, w, h); several after Ctrl+click
         self.hover = None      # window rect under cursor
         self.press = None      # drag start
         self.dragging = False
@@ -381,16 +410,18 @@ class Snip:
                 if self.dragging or abs(x - px) > DRAG_THRESHOLD or abs(y - py) > DRAG_THRESHOLD:
                     self.dragging = True
                     self.hover = None
-                    self.sel = (min(px, x), min(py, y), abs(x - px) + 1, abs(y - py) + 1)
+                    self.sel = [(min(px, x), min(py, y), abs(x - px) + 1, abs(y - py) + 1)]
             self.update_hover(x, y)
         elif t == BUTTON_PRESS:
             if e.detail == 3:
                 return self.quit()
             if e.detail != 1:
                 return
+            self.press = None
+            if e.state & CONTROL:
+                return self.toggle_window(x, y)
             if e.state & SHIFT:
-                self.sel = self.monitor_at(x, y)
-                self.press = None
+                self.sel = [self.monitor_at(x, y)]
                 return
             self.press = (x, y)
             self.dragging = False
@@ -398,16 +429,27 @@ class Snip:
             if e.detail != 1 or not self.press:
                 return
             if not self.dragging:
-                self.sel = self.window_at(x, y) or self.monitor_at(x, y)
+                self.sel = [self.window_at(x, y) or self.monitor_at(x, y)]
             self.press = None
             self.dragging = False
         else:
             self.on_key(e)
 
+    def toggle_window(self, x, y):
+        r = self.window_at(x, y)
+        if not r:
+            return
+        # a dragged area or monitor can't be combined with windows: start over
+        self.sel = [s for s in self.sel if s in self.windows]
+        if r in self.sel:
+            self.sel.remove(r)
+        else:
+            self.sel.append(r)
+
     def on_key(self, e):
         key = (X.XKeysymToString(X.XLookupKeysym(byref(e), 0)) or b"").decode().lower()
         ctrl, sup = e.state & CONTROL, e.state & MOD4
-        whole = (0, 0, self.W, self.H)
+        whole = [(0, 0, self.W, self.H)]
         if key in ("print", "sys_req") or (sup and key == "s"):
             self.sel = whole
         elif key == "escape":
@@ -419,31 +461,30 @@ class Snip:
         elif key == "a":
             self.sel = whole
         elif key == "m":
-            self.sel = self.monitor_at(*self.mouse)
+            self.sel = [self.monitor_at(*self.mouse)]
 
     # ---- drawing -----------------------------------------------------------
     def frame(self):
-        """What is on screen: (focus rect, is it a selection, its label box)."""
-        focus = self.sel or self.hover
+        """What is on screen: (selected rects, hovered window, label box)."""
+        sel = tuple(self.sel)
+        hover = self.hover if self.hover not in sel and (not sel or self.windows_only()) else None
         label = None
-        if self.sel and self.font:
-            x, y, w, h = self.sel
-            text = f"{w} x {h}".encode()
+        if sel and self.font:
+            x, y, w, h = bbox(sel)
+            text = f"{w} x {h}" + (f"  ({len(sel)} windows)" if len(sel) > 1 else "")
+            text = text.encode()
             tw = X.XTextWidth(self.font, text, len(text))
             label = (max(0, min(x, self.W - tw - 12)), y - 24 if y >= 24 else y + 4, tw + 12, 20, text)
-        return focus, bool(self.sel), label
+        return sel, hover, label
+
+    def windows_only(self):
+        return all(r in self.windows for r in self.sel)
 
     def extent(self, frame):
         """Bounding box of everything a frame draws on top of the dimmed screenshot."""
-        focus, _, label = frame
-        boxes = [label[:4]] if label else []
-        if focus:
-            boxes.append(focus)
-        if not boxes:
-            return None
-        x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
-        x1, y1 = max(b[0] + b[2] for b in boxes), max(b[1] + b[3] for b in boxes)
-        return x0, y0, x1 - x0, y1 - y0
+        sel, hover, label = frame
+        boxes = list(sel) + ([hover] if hover else []) + ([label[:4]] if label else [])
+        return bbox(boxes) if boxes else None
 
     def draw(self):
         # Only the area that changed is recomposed in the back buffer and copied to the
@@ -456,27 +497,22 @@ class Snip:
             dirty = (0, 0, W, H)
         else:
             boxes = [b for b in (self.extent(self.last_frame), self.extent(frame)) if b]
-            if not boxes:
-                dirty = None
-            else:
-                x0, y0 = max(0, min(b[0] for b in boxes)), max(0, min(b[1] for b in boxes))
-                x1 = min(W, max(b[0] + b[2] for b in boxes))
-                y1 = min(H, max(b[1] + b[3] for b in boxes))
-                dirty = (x0, y0, x1 - x0, y1 - y0)
-        if dirty and dirty[2] > 0 and dirty[3] > 0:
+            dirty = clip(bbox(boxes), W, H) if boxes else None
+        if dirty:
             dx, dy, dw, dh = dirty
             X.XCopyArea(d, self.dim, self.back, gc, dx, dy, dw, dh, dx, dy)
-            focus, selected, label = frame
-            if focus:
-                x, y, w, h = focus
-                # undim the selection (or hovered window) and outline it
+            sel, hover, label = frame
+            # undim the selection (and hovered window) and outline them
+            for x, y, w, h in sel + ((hover,) if hover else ()):
                 X.XCopyArea(d, self.bright, self.back, gc, x, y, w, h, x, y)
-                X.XSetForeground(d, gc, ACCENT)
-                if selected:
-                    X.XSetLineAttributes(d, gc, 2, 0, 1, 0)
-                else:
-                    X.XSetLineAttributes(d, gc, 1, 1, 1, 0)  # LineOnOffDash
-                    X.XSetDashes(d, gc, 0, b"\x06\x04", 2)
+            X.XSetForeground(d, gc, ACCENT)
+            if hover:
+                X.XSetLineAttributes(d, gc, 1, 1, 1, 0)  # LineOnOffDash
+                X.XSetDashes(d, gc, 0, b"\x06\x04", 2)
+                x, y, w, h = hover
+                X.XDrawRectangle(d, self.back, gc, x + 1, y + 1, max(w - 3, 0), max(h - 3, 0))
+            X.XSetLineAttributes(d, gc, 2, 0, 1, 0)
+            for x, y, w, h in sel:
                 X.XDrawRectangle(d, self.back, gc, x + 1, y + 1, max(w - 3, 0), max(h - 3, 0))
             if label:
                 bx, by, bw, bh, text = label
@@ -486,24 +522,25 @@ class Snip:
                 X.XDrawString(d, self.back, gc, bx + 6, by + 15, text, len(text))
         if self.exposed:
             dirty, self.exposed = (0, 0, W, H), False
-        if dirty and dirty[2] > 0 and dirty[3] > 0:
+        if dirty:
             X.XCopyArea(d, self.back, self.win, gc, *dirty, dirty[0], dirty[1])
         self.last_frame = frame
         # wait for the server to finish, so slow redraws don't queue up behind the mouse
         X.XSync(d, 0)
 
     # ---- output ------------------------------------------------------------
-    def finish(self, rect, save):
-        x, y, w, h = (int(v) for v in rect)
-        x, y = max(0, x), max(0, y)
-        w, h = min(w, self.W - x), min(h, self.H - y)
+    def finish(self, rects, save):
+        rects = [c for c in (clip(r, self.W, self.H) for r in rects) if c]
         self.quit()
-        if w < 1 or h < 1:
+        if not rects:
             return
+        x, y, w, h = bbox(rects)
         bpl = self.bpl
         crop = b"".join(self.shot[(y + r) * bpl + x * 4:(y + r) * bpl + (x + w) * 4]
                         for r in range(h))
-        png = png_from_bgrx(crop, w, h)
+        # several windows: keep only them, the rest of their bounding box transparent
+        keep = [(rx - x, ry - y, rw, rh) for rx, ry, rw, rh in rects] if len(rects) > 1 else None
+        png = png_from_bgrx(crop, w, h, keep)
         if save:
             os.makedirs(SAVE_DIR, exist_ok=True)
             path = os.path.join(SAVE_DIR, time.strftime("%F_%H-%M-%S") + ".png")
