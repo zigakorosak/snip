@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Freeze all monitors and pick what to capture.
+
+  drag            select a rectangle (drag again to redo)
+  click           select the window under the cursor
+  Shift+click, m  select the monitor under the cursor
+  Print, Super+Shift+S, a
+                  select all monitors
+  Ctrl+C / Enter  copy the selection to the clipboard (everything if nothing is selected)
+  Ctrl+S          save to ~/Pictures/Screenshots
+  Esc / right     cancel
+"""
+import json
+import os
+import subprocess
+import time
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gtk  # noqa: E402
+
+SAVE_DIR = os.path.expanduser("~/Pictures/Screenshots")
+ACCENT = (0.20, 0.60, 1.0)
+DIM = 0.45
+DRAG_THRESHOLD = 4
+
+
+def i3(kind):
+    try:
+        return json.loads(subprocess.check_output(["i3-msg", "-t", kind], timeout=2))
+    except Exception:
+        return None
+
+
+def visible_windows():
+    """Rects of windows actually on screen, topmost first (floating before tiled)."""
+    tree = i3("get_tree")
+    if not tree:
+        return []
+    visible = {w["name"] for w in i3("get_workspaces") or [] if w["visible"]}
+    tiled, floating = [], []
+
+    def walk(n, out, shown=True):
+        if not shown:
+            return
+        if n.get("window") and not n.get("swallows"):
+            r = n["rect"]
+            out.append((r["x"], r["y"], r["width"], r["height"]))
+        kids = n.get("nodes", [])
+        if n.get("layout") in ("tabbed", "stacked") and kids:
+            front = n["focus"][0] if n.get("focus") else kids[0]["id"]
+            kids = [k for k in kids if k["id"] == front]
+        for k in kids:
+            walk(k, out)
+        for f in n.get("floating_nodes", []):
+            walk(f, floating)
+
+    def find_ws(n):
+        if n.get("type") == "workspace":
+            if n["name"] in visible:
+                walk(n, tiled)
+            return
+        for c in n.get("nodes", []):
+            find_ws(c)
+
+    find_ws(tree)
+    return floating[::-1] + tiled
+
+
+def monitors():
+    outs = i3("get_outputs") or []
+    rects = [(o["rect"]["x"], o["rect"]["y"], o["rect"]["width"], o["rect"]["height"])
+             for o in outs if o.get("active")]
+    return rects
+
+
+def contains(r, x, y):
+    return r[0] <= x < r[0] + r[2] and r[1] <= y < r[1] + r[3]
+
+
+class Snip(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.POPUP)
+        root = Gdk.get_default_root_window()
+        self.W, self.H = root.get_width(), root.get_height()
+        # freeze: grab the screen before anything of ours is drawn
+        self.shot = Gdk.pixbuf_get_from_window(root, 0, 0, self.W, self.H)
+        self.windows = visible_windows()
+        self.monitors = monitors() or [(0, 0, self.W, self.H)]
+
+        self.sel = None        # (x, y, w, h)
+        self.hover = None      # window rect under cursor
+        self.press = None      # drag start
+        self.dragging = False
+        self.mouse = (0, 0)
+
+        self.move(0, 0)
+        self.set_default_size(self.W, self.H)
+        self.set_app_paintable(True)
+        self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.BUTTON_PRESS_MASK
+                        | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.KEY_PRESS_MASK)
+        self.connect("draw", self.on_draw)
+        self.connect("motion-notify-event", self.on_motion)
+        self.connect("button-press-event", self.on_press)
+        self.connect("button-release-event", self.on_release)
+        self.connect("key-press-event", self.on_key)
+        self.connect("map-event", self.on_map)
+        self.show_all()
+
+    def on_map(self, *_):
+        win = self.get_window()
+        win.set_cursor(Gdk.Cursor.new_from_name(win.get_display(), "crosshair"))
+        seat = win.get_display().get_default_seat()
+        # the popup gets no keyboard focus from i3, so take it explicitly
+        for _ in range(50):
+            if seat.grab(win, Gdk.SeatCapabilities.ALL, True, None, None, None) == Gdk.GrabStatus.SUCCESS:
+                break
+            time.sleep(0.02)
+        else:
+            # something else (e.g. the lock screen) owns the input; never leave a frozen overlay up
+            subprocess.Popen(["notify-send", "-t", "3000", "Screenshot", "Couldn't grab the keyboard"])
+            return self.quit()
+        _, x, y, _ = win.get_device_position(seat.get_pointer())
+        self.update_hover(x, y)
+
+    # ---- selection helpers -------------------------------------------------
+    def window_at(self, x, y):
+        return next((r for r in self.windows if contains(r, x, y)), None)
+
+    def monitor_at(self, x, y):
+        return next((r for r in self.monitors if contains(r, x, y)), self.monitors[0])
+
+    def update_hover(self, x, y):
+        self.mouse = (x, y)
+        if not self.dragging:
+            self.hover = self.window_at(x, y)
+        self.queue_draw()
+
+    # ---- events ------------------------------------------------------------
+    def on_motion(self, _w, ev):
+        x, y = int(ev.x), int(ev.y)
+        if self.press:
+            px, py = self.press
+            if self.dragging or abs(x - px) > DRAG_THRESHOLD or abs(y - py) > DRAG_THRESHOLD:
+                self.dragging = True
+                self.hover = None
+                self.sel = (min(px, x), min(py, y), abs(x - px) + 1, abs(y - py) + 1)
+        self.update_hover(x, y)
+
+    def on_press(self, _w, ev):
+        if ev.button == 3:
+            return self.quit()
+        if ev.button != 1:
+            return
+        if ev.type != Gdk.EventType.BUTTON_PRESS:
+            return     # ignore the extra double/triple-click events
+        if ev.state & Gdk.ModifierType.SHIFT_MASK:
+            self.sel = self.monitor_at(ev.x, ev.y)
+            self.press = None
+            return self.queue_draw()
+        self.press = (int(ev.x), int(ev.y))
+        self.dragging = False
+
+    def on_release(self, _w, ev):
+        if ev.button != 1 or not self.press:
+            return
+        if not self.dragging:
+            self.sel = self.window_at(ev.x, ev.y) or self.monitor_at(ev.x, ev.y)
+        self.press = None
+        self.dragging = False
+        self.queue_draw()
+
+    def on_key(self, _w, ev):
+        key = Gdk.keyval_name(ev.keyval) or ""
+        ctrl = ev.state & Gdk.ModifierType.CONTROL_MASK
+        sup = ev.state & (Gdk.ModifierType.MOD4_MASK | Gdk.ModifierType.SUPER_MASK)
+        if key in ("Print", "Sys_Req") or (sup and key.lower() == "s"):
+            self.sel = (0, 0, self.W, self.H)
+            self.queue_draw()
+        elif key == "Escape":
+            self.quit()
+        elif key in ("Return", "KP_Enter") or (ctrl and key.lower() == "c"):
+            self.finish(self.sel or (0, 0, self.W, self.H), save=False)
+        elif ctrl and key.lower() == "s":
+            self.finish(self.sel or (0, 0, self.W, self.H), save=True)
+        elif key.lower() == "a":
+            self.sel = (0, 0, self.W, self.H)
+            self.queue_draw()
+        elif key.lower() == "m":
+            self.sel = self.monitor_at(*self.mouse)
+            self.queue_draw()
+
+    # ---- drawing -----------------------------------------------------------
+    def on_draw(self, _w, cr):
+        Gdk.cairo_set_source_pixbuf(cr, self.shot, 0, 0)
+        cr.paint()
+        focus = self.sel or self.hover
+        # dim everything outside the selection (or hovered window)
+        cr.set_fill_rule(1)  # even-odd
+        cr.rectangle(0, 0, self.W, self.H)
+        if focus:
+            cr.rectangle(*focus)
+        cr.set_source_rgba(0, 0, 0, DIM)
+        cr.fill()
+        if focus:
+            x, y, w, h = focus
+            cr.set_source_rgb(*ACCENT)
+            cr.set_line_width(2 if self.sel else 1)
+            if not self.sel:
+                cr.set_dash([6, 4])
+            cr.rectangle(x + 1, y + 1, w - 2, h - 2)
+            cr.stroke()
+            cr.set_dash([])
+            if self.sel:
+                self.label(cr, f"{w} × {h}", x, y)
+
+    def label(self, cr, text, x, y):
+        cr.select_font_face("Sans", 0, 1)
+        cr.set_font_size(13)
+        ext = cr.text_extents(text)
+        bx = max(0, min(x, self.W - ext.width - 12))
+        by = y - 24 if y >= 24 else y + 4
+        cr.set_source_rgba(0, 0, 0, 0.75)
+        cr.rectangle(bx, by, ext.width + 12, 20)
+        cr.fill()
+        cr.set_source_rgb(1, 1, 1)
+        cr.move_to(bx + 6, by + 15)
+        cr.show_text(text)
+
+    # ---- output ------------------------------------------------------------
+    def finish(self, rect, save):
+        x, y, w, h = (int(v) for v in rect)
+        x, y = max(0, x), max(0, y)
+        w, h = min(w, self.W - x), min(h, self.H - y)
+        if w < 1 or h < 1:
+            return self.quit()
+        crop = self.shot.new_subpixbuf(x, y, w, h)
+        self.hide()
+        if save:
+            os.makedirs(SAVE_DIR, exist_ok=True)
+            path = os.path.join(SAVE_DIR, time.strftime("%F_%H-%M-%S") + ".png")
+            crop.savev(path, "png", [], [])
+            subprocess.Popen(["notify-send", "-t", "3000", "Screenshot saved", path])
+        else:
+            ok, png = crop.save_to_bufferv("png", [], [])
+            # xclip keeps running in the background to serve the clipboard
+            p = subprocess.Popen(["xclip", "-selection", "clipboard", "-t", "image/png"],
+                                 stdin=subprocess.PIPE, start_new_session=True)
+            p.stdin.write(png)
+            p.stdin.close()
+        self.quit()
+
+    def quit(self):
+        Gtk.main_quit()
+
+
+if __name__ == "__main__":
+    Snip()
+    Gtk.main()
