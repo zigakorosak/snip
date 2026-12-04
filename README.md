@@ -2,7 +2,7 @@
 
 A small screenshot tool for **i3 on X11** that freezes *all* monitors at once and lets you pick what to capture — a dragged rectangle, a window, a monitor or everything — then copies it to the clipboard or saves it.
 
-Written because Flameshot (14) asks which monitor to use instead of spanning them, and ksnip didn't fit the i3 workflow. It's a single Python file with no build step.
+Written because Flameshot (14) asks which monitor to use instead of spanning them, and ksnip didn't fit the i3 workflow. It's a single Python file with no build step and **no dependencies beyond Python itself**: it talks to the X server through `libX11` (part of every Xorg install) via `ctypes`, writes PNGs with `zlib`, and serves the clipboard itself, the way `xclip` does.
 
 ## Controls
 
@@ -21,11 +21,19 @@ Hovering highlights the window under the cursor; the selected area shows its siz
 ## Requirements
 
 - X11 with **i3** (window and monitor rectangles come from `i3-msg`; without i3 only drag-select and "all" work)
-- Python 3 with PyGObject and GTK 3
-- `xclip` (clipboard), `notify-send` (save notification)
+- Python 3 (standard library only)
+- Optional: `notify-send` for the "saved" popup
 
-Arch: `pacman -S python-gobject gtk3 xclip libnotify`
-Debian/Ubuntu: `apt install python3-gi gir1.2-gtk-3.0 xclip libnotify-bin`
+On a fresh Arch + i3 install that's usually just:
+
+```sh
+sudo pacman -S --needed python
+```
+
+(`libnotify` adds `notify-send`, but you also need a notification daemon such as `dunst` to see anything.)
+Debian/Ubuntu already ship `python3`.
+
+Limits: 24/32-bit colour displays only (the normal case). Copies bigger than the X server's maximum request size (usually 16 MB of PNG) are refused rather than sent in chunks.
 
 ## Running with i3wm
 
@@ -58,8 +66,8 @@ No `for_window` rules are needed: snip opens as an override-redirect popup that 
 **Troubleshooting**
 
 - *"Couldn't grab the keyboard" notification*: something else holds the keyboard, usually a lock screen, or i3 itself while the key is still held. Add `--release` to the binding (`bindsym --release Print exec ...`) so snip starts after the key comes up.
-- *Nothing happens*: run `~/.local/bin/snip` in a terminal to see the error, most often a missing `python-gobject`/`gir1.2-gtk-3.0`.
-- *Copy works but pasting gives nothing*: `xclip` keeps running in the background to serve the clipboard; check it's installed and not being killed.
+- *Nothing happens*: run `~/.local/bin/snip` in a terminal to see the error. `python3: not found` means Python isn't installed.
+- *Pasting gives nothing*: after Ctrl+C, a small background `snip` process owns the clipboard until something else is copied (X11 has no clipboard storage of its own). If you kill it, the copied image is gone. Apps must accept `image/png` (browsers, chat apps, GIMP and LibreOffice do).
 
 ## Notes
 

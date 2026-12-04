@@ -9,26 +9,146 @@
   Ctrl+C / Enter  copy the selection to the clipboard (everything if nothing is selected)
   Ctrl+S          save to ~/Pictures/Screenshots
   Esc / right     cancel
+
+Needs only Python 3 and libX11 (part of every Xorg install): Xlib is called
+through ctypes, the PNG is written with zlib, and the clipboard is served by a
+small background process (like xclip does). Window/monitor picking uses i3-msg.
 """
+import ctypes
+import ctypes.util
 import json
 import os
+import shutil
+import struct
 import subprocess
+import sys
 import time
-
-import gi
-gi.require_version("Gtk", "3.0")
-gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, Gtk  # noqa: E402
+import zlib
+from ctypes import (CFUNCTYPE, POINTER, Structure, Union, byref, c_char_p, c_int,
+                    c_long, c_uint, c_ulong, c_void_p)
 
 SAVE_DIR = os.path.expanduser("~/Pictures/Screenshots")
-ACCENT = (0.20, 0.60, 1.0)
+ACCENT = 0x3399FF
 DIM = 0.45
 DRAG_THRESHOLD = 4
 
+# ---- Xlib through ctypes ----------------------------------------------------
+X = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
 
+
+class XImage(Structure):  # leading fields only; instances come from Xlib
+    _fields_ = [("width", c_int), ("height", c_int), ("xoffset", c_int), ("format", c_int),
+                ("data", c_void_p), ("byte_order", c_int), ("bitmap_unit", c_int),
+                ("bitmap_bit_order", c_int), ("bitmap_pad", c_int), ("depth", c_int),
+                ("bytes_per_line", c_int), ("bits_per_pixel", c_int)]
+
+
+class XInputEvent(Structure):  # shared layout of XKeyEvent / XButtonEvent / XMotionEvent
+    _fields_ = [("type", c_int), ("serial", c_ulong), ("send_event", c_int), ("display", c_void_p),
+                ("window", c_ulong), ("root", c_ulong), ("subwindow", c_ulong), ("time", c_ulong),
+                ("x", c_int), ("y", c_int), ("x_root", c_int), ("y_root", c_int),
+                ("state", c_uint), ("detail", c_uint), ("same_screen", c_int)]
+
+
+class XPropertyEvent(Structure):
+    _fields_ = [("type", c_int), ("serial", c_ulong), ("send_event", c_int), ("display", c_void_p),
+                ("window", c_ulong), ("atom", c_ulong), ("time", c_ulong), ("state", c_int)]
+
+
+class XSelectionRequestEvent(Structure):
+    _fields_ = [("type", c_int), ("serial", c_ulong), ("send_event", c_int), ("display", c_void_p),
+                ("owner", c_ulong), ("requestor", c_ulong), ("selection", c_ulong),
+                ("target", c_ulong), ("property", c_ulong), ("time", c_ulong)]
+
+
+class XSelectionEvent(Structure):
+    _fields_ = [("type", c_int), ("serial", c_ulong), ("send_event", c_int), ("display", c_void_p),
+                ("requestor", c_ulong), ("selection", c_ulong), ("target", c_ulong),
+                ("property", c_ulong), ("time", c_ulong)]
+
+
+class XEvent(Union):
+    _fields_ = [("type", c_int), ("xinput", XInputEvent), ("xproperty", XPropertyEvent),
+                ("xselectionrequest", XSelectionRequestEvent), ("xselection", XSelectionEvent),
+                ("pad", c_long * 24)]
+
+
+class XSetWindowAttributes(Structure):
+    _fields_ = [("background_pixmap", c_ulong), ("background_pixel", c_ulong),
+                ("border_pixmap", c_ulong), ("border_pixel", c_ulong), ("bit_gravity", c_int),
+                ("win_gravity", c_int), ("backing_store", c_int), ("backing_planes", c_ulong),
+                ("backing_pixel", c_ulong), ("save_under", c_int), ("event_mask", c_long),
+                ("do_not_propagate_mask", c_long), ("override_redirect", c_int),
+                ("colormap", c_ulong), ("cursor", c_ulong)]
+
+
+D, W_, GC, I, U, L = c_void_p, c_ulong, c_void_p, c_int, c_uint, c_long
+for name, res, args in [
+    ("XOpenDisplay", D, [c_char_p]), ("XCloseDisplay", I, [D]),
+    ("XDefaultScreen", I, [D]), ("XRootWindow", W_, [D, I]),
+    ("XDisplayWidth", I, [D, I]), ("XDisplayHeight", I, [D, I]),
+    ("XDefaultVisual", c_void_p, [D, I]), ("XDefaultDepth", I, [D, I]),
+    ("XGetImage", POINTER(XImage), [D, W_, I, I, U, U, c_ulong, I]),
+    ("XCreateImage", POINTER(XImage), [D, c_void_p, U, I, I, c_void_p, U, U, I, I]),
+    ("XPutImage", I, [D, W_, GC, POINTER(XImage), I, I, I, I, U, U]),
+    ("XCreatePixmap", W_, [D, W_, U, U, U]),
+    ("XCreateGC", GC, [D, W_, c_ulong, c_void_p]),
+    ("XCopyArea", I, [D, W_, W_, GC, I, I, U, U, I, I]),
+    ("XCreateWindow", W_, [D, W_, I, I, U, U, U, I, U, c_void_p, c_ulong,
+                           POINTER(XSetWindowAttributes)]),
+    ("XCreateSimpleWindow", W_, [D, W_, I, I, U, U, U, c_ulong, c_ulong]),
+    ("XMapRaised", I, [D, W_]), ("XDestroyWindow", I, [D, W_]),
+    ("XSelectInput", I, [D, W_, L]),
+    ("XCreateFontCursor", W_, [D, U]),
+    ("XGrabKeyboard", I, [D, W_, I, I, I, c_ulong]),
+    ("XGrabPointer", I, [D, W_, I, U, I, I, W_, W_, c_ulong]),
+    ("XQueryPointer", I, [D, W_, POINTER(c_ulong), POINTER(c_ulong), POINTER(c_int),
+                          POINTER(c_int), POINTER(c_int), POINTER(c_int), POINTER(c_uint)]),
+    ("XNextEvent", I, [D, POINTER(XEvent)]), ("XPending", I, [D]),
+    ("XLookupKeysym", c_ulong, [POINTER(XInputEvent), I]),
+    ("XKeysymToString", c_char_p, [c_ulong]),
+    ("XSetForeground", I, [D, GC, c_ulong]),
+    ("XSetLineAttributes", I, [D, GC, U, I, I, I]),
+    ("XSetDashes", I, [D, GC, I, c_char_p, I]),
+    ("XDrawRectangle", I, [D, W_, GC, I, I, U, U]),
+    ("XFillRectangle", I, [D, W_, GC, I, I, U, U]),
+    ("XLoadQueryFont", c_void_p, [D, c_char_p]),
+    ("XSetFont", I, [D, GC, W_]),
+    ("XTextWidth", I, [c_void_p, c_char_p, I]),
+    ("XDrawString", I, [D, W_, GC, I, I, c_char_p, I]),
+    ("XFlush", I, [D]), ("XSync", I, [D, I]),
+    ("XInternAtom", c_ulong, [D, c_char_p, I]),
+    ("XSetSelectionOwner", I, [D, c_ulong, W_, c_ulong]),
+    ("XGetSelectionOwner", W_, [D, c_ulong]),
+    ("XChangeProperty", I, [D, W_, c_ulong, c_ulong, I, I, c_void_p, I]),
+    ("XSendEvent", I, [D, W_, I, L, POINTER(XEvent)]),
+    ("XExtendedMaxRequestSize", L, [D]), ("XMaxRequestSize", L, [D]),
+]:
+    fn = getattr(X, name)
+    fn.restype, fn.argtypes = res, args
+
+# Ignore X protocol errors (e.g. a clipboard requestor that vanished) instead of exiting.
+_on_error = CFUNCTYPE(c_int, c_void_p, c_void_p)(lambda d, e: 0)
+X.XSetErrorHandler.argtypes = [c_void_p]
+X.XSetErrorHandler(ctypes.cast(_on_error, c_void_p))
+
+ZPIXMAP, ALL_PLANES = 2, (1 << 64) - 1
+KEY_PRESS, BUTTON_PRESS, BUTTON_RELEASE, MOTION, EXPOSE = 2, 4, 5, 6, 12
+PROPERTY_NOTIFY, SELECTION_CLEAR, SELECTION_REQUEST, SELECTION_NOTIFY = 28, 29, 30, 31
+SHIFT, CONTROL, MOD4 = 1, 4, 64
+XC_CROSSHAIR, XA_ATOM, XA_STRING = 34, 4, 31
+
+
+def notify(title, body=""):
+    if shutil.which("notify-send"):
+        subprocess.Popen(["notify-send", "-t", "3000", title, body])
+
+
+# ---- i3 geometry ------------------------------------------------------------
 def i3(kind):
     try:
-        return json.loads(subprocess.check_output(["i3-msg", "-t", kind], timeout=2))
+        return json.loads(subprocess.check_output(["i3-msg", "-t", kind], timeout=2,
+                                                  stderr=subprocess.DEVNULL))
     except Exception:
         return None
 
@@ -36,14 +156,12 @@ def i3(kind):
 def visible_windows():
     """Rects of windows actually on screen, topmost first (floating before tiled)."""
     tree = i3("get_tree")
-    if not tree:
+    if not isinstance(tree, dict):
         return []
     visible = {w["name"] for w in i3("get_workspaces") or [] if w["visible"]}
     tiled, floating = [], []
 
-    def walk(n, out, shown=True):
-        if not shown:
-            return
+    def walk(n, out):
         if n.get("window") and not n.get("swallows"):
             r = n["rect"]
             out.append((r["x"], r["y"], r["width"], r["height"]))
@@ -69,60 +187,158 @@ def visible_windows():
 
 
 def monitors():
-    outs = i3("get_outputs") or []
-    rects = [(o["rect"]["x"], o["rect"]["y"], o["rect"]["width"], o["rect"]["height"])
-             for o in outs if o.get("active")]
-    return rects
+    outs = i3("get_outputs")
+    if not isinstance(outs, list):
+        return []
+    return [(o["rect"]["x"], o["rect"]["y"], o["rect"]["width"], o["rect"]["height"])
+            for o in outs if o.get("active")]
 
 
 def contains(r, x, y):
     return r[0] <= x < r[0] + r[2] and r[1] <= y < r[1] + r[3]
 
 
-class Snip(Gtk.Window):
+# ---- PNG ----------------------------------------------------------------------
+def png_from_bgrx(bgrx, w, h):
+    rgb = bytearray(w * h * 3)
+    rgb[0::3], rgb[1::3], rgb[2::3] = bgrx[2::4], bgrx[1::4], bgrx[0::4]
+    stride = w * 3
+    raw = b"".join(b"\0" + rgb[i * stride:(i + 1) * stride] for i in range(h))
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+# ---- clipboard ----------------------------------------------------------------
+def serve_clipboard(png):
+    """Own CLIPBOARD from a detached child until someone else copies (as xclip does)."""
+    if os.fork():
+        return
+    os.setsid()
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)
+    d = X.XOpenDisplay(None)
+    if not d:
+        os._exit(1)
+    root = X.XRootWindow(d, X.XDefaultScreen(d))
+    win = X.XCreateSimpleWindow(d, root, 0, 0, 1, 1, 0, 0, 0)
+    X.XSelectInput(d, win, 1 << 22)  # PropertyChangeMask
+    atom = lambda s: X.XInternAtom(d, s, 0)
+    clipboard, targets_atom, png_atom = atom(b"CLIPBOARD"), atom(b"TARGETS"), atom(b"image/png")
+
+    # a real server timestamp for the ownership claim: append nothing to a property
+    X.XChangeProperty(d, win, atom(b"_SNIP_TIME"), XA_STRING, 8, 2, None, 0)
+    ev = XEvent()
+    while True:
+        X.XNextEvent(d, byref(ev))
+        if ev.type == PROPERTY_NOTIFY:
+            stamp = ev.xproperty.time
+            break
+    X.XSetSelectionOwner(d, clipboard, win, stamp)
+    if X.XGetSelectionOwner(d, clipboard) != win:
+        os._exit(1)
+
+    limit = (X.XExtendedMaxRequestSize(d) or X.XMaxRequestSize(d)) * 4 - 1024
+    data = ctypes.create_string_buffer(png, len(png))
+    targets = (c_long * 2)(targets_atom, png_atom)
+    while True:
+        X.XNextEvent(d, byref(ev))
+        if ev.type == SELECTION_CLEAR:
+            os._exit(0)
+        if ev.type != SELECTION_REQUEST:
+            continue
+        r = ev.xselectionrequest
+        prop = r.property or r.target  # obsolete clients pass None
+        if r.target == targets_atom:
+            X.XChangeProperty(d, r.requestor, prop, XA_ATOM, 32, 0, targets, 2)
+        elif r.target == png_atom and len(png) <= limit:
+            X.XChangeProperty(d, r.requestor, prop, png_atom, 8, 0, data, len(png))
+        else:
+            prop = 0  # refuse
+        reply = XEvent()
+        s = reply.xselection
+        s.type, s.display, s.requestor = SELECTION_NOTIFY, d, r.requestor
+        s.selection, s.target, s.property, s.time = r.selection, r.target, prop, r.time
+        X.XSendEvent(d, r.requestor, 0, 0, byref(reply))
+        X.XFlush(d)
+
+
+# ---- overlay --------------------------------------------------------------------
+class Snip:
     def __init__(self):
-        super().__init__(type=Gtk.WindowType.POPUP)
-        root = Gdk.get_default_root_window()
-        self.W, self.H = root.get_width(), root.get_height()
+        d = self.d = X.XOpenDisplay(None)
+        if not d:
+            sys.exit("snip: cannot open the X display")
+        scr = X.XDefaultScreen(d)
+        root = X.XRootWindow(d, scr)
+        W, H = self.W, self.H = X.XDisplayWidth(d, scr), X.XDisplayHeight(d, scr)
+
         # freeze: grab the screen before anything of ours is drawn
-        self.shot = Gdk.pixbuf_get_from_window(root, 0, 0, self.W, self.H)
+        img = X.XGetImage(d, root, 0, 0, W, H, ALL_PLANES, ZPIXMAP)
+        if not img:
+            sys.exit("snip: could not read the screen")
+        im = img.contents
+        if im.bits_per_pixel != 32 or im.byte_order != 0:
+            sys.exit("snip: only 24/32-bit little-endian displays are supported")
+        self.bpl = im.bytes_per_line
+        self.shot = ctypes.string_at(im.data, self.bpl * H)
         self.windows = visible_windows()
-        self.monitors = monitors() or [(0, 0, self.W, self.H)]
+        self.monitors = monitors() or [(0, 0, W, H)]
+
+        depth, visual = X.XDefaultDepth(d, scr), X.XDefaultVisual(d, scr)
+        self.gc = X.XCreateGC(d, root, 0, None)
+        self.bright = X.XCreatePixmap(d, root, W, H, depth)
+        X.XPutImage(d, self.bright, self.gc, img, 0, 0, 0, 0, W, H)
+        dimmed = self.shot.translate(bytes(int(i * (1 - DIM)) for i in range(256)))
+        self._dim_buf = ctypes.create_string_buffer(dimmed, len(dimmed))  # must outlive dimg
+        dimg = X.XCreateImage(d, visual, depth, ZPIXMAP, 0, ctypes.cast(self._dim_buf, c_void_p),
+                              W, H, 32, self.bpl)
+        self.dim = X.XCreatePixmap(d, root, W, H, depth)
+        X.XPutImage(d, self.dim, self.gc, dimg, 0, 0, 0, 0, W, H)
+        self.back = X.XCreatePixmap(d, root, W, H, depth)  # draw here, then blit: no flicker
+
+        self.font = X.XLoadQueryFont(d, b"-*-dejavu sans-bold-r-*-*-14-*-*-*-*-*-iso10646-1") \
+            or X.XLoadQueryFont(d, b"fixed")
+        if self.font:  # XFontStruct: ext_data pointer, then the font id
+            X.XSetFont(d, self.gc, ctypes.cast(self.font, POINTER(c_ulong))[1])
+
+        cursor = X.XCreateFontCursor(d, XC_CROSSHAIR)
+        a = XSetWindowAttributes(override_redirect=1, background_pixmap=0, cursor=cursor,
+                                 event_mask=(1 << 0) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 15))
+        # CWBackPixmap | CWOverrideRedirect | CWEventMask | CWCursor
+        self.win = X.XCreateWindow(d, root, 0, 0, W, H, 0, 0, 1, None,
+                                   1 | (1 << 9) | (1 << 11) | (1 << 14), byref(a))
+        X.XMapRaised(d, self.win)
+        X.XSync(d, 0)
 
         self.sel = None        # (x, y, w, h)
         self.hover = None      # window rect under cursor
         self.press = None      # drag start
         self.dragging = False
         self.mouse = (0, 0)
+        self.running = True
 
-        self.move(0, 0)
-        self.set_default_size(self.W, self.H)
-        self.set_app_paintable(True)
-        self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.BUTTON_PRESS_MASK
-                        | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.KEY_PRESS_MASK)
-        self.connect("draw", self.on_draw)
-        self.connect("motion-notify-event", self.on_motion)
-        self.connect("button-press-event", self.on_press)
-        self.connect("button-release-event", self.on_release)
-        self.connect("key-press-event", self.on_key)
-        self.connect("map-event", self.on_map)
-        self.show_all()
-
-    def on_map(self, *_):
-        win = self.get_window()
-        win.set_cursor(Gdk.Cursor.new_from_name(win.get_display(), "crosshair"))
-        seat = win.get_display().get_default_seat()
-        # the popup gets no keyboard focus from i3, so take it explicitly
+        # i3 doesn't focus override-redirect windows, so take keyboard and pointer explicitly
         for _ in range(50):
-            if seat.grab(win, Gdk.SeatCapabilities.ALL, True, None, None, None) == Gdk.GrabStatus.SUCCESS:
-                break
+            if X.XGrabKeyboard(d, self.win, 1, 1, 1, 0) == 0:
+                if X.XGrabPointer(d, self.win, 1, (1 << 2) | (1 << 3) | (1 << 6), 1, 1, 0,
+                                  cursor, 0) == 0:
+                    break
             time.sleep(0.02)
         else:
             # something else (e.g. the lock screen) owns the input; never leave a frozen overlay up
-            subprocess.Popen(["notify-send", "-t", "3000", "Screenshot", "Couldn't grab the keyboard"])
-            return self.quit()
-        _, x, y, _ = win.get_device_position(seat.get_pointer())
-        self.update_hover(x, y)
+            notify("Screenshot", "Couldn't grab the keyboard")
+            sys.exit(1)
+
+        rw, cw, rx, ry, wx, wy, mask = (c_ulong(), c_ulong(), c_int(), c_int(), c_int(), c_int(),
+                                        c_uint())
+        X.XQueryPointer(d, self.win, byref(rw), byref(cw), byref(rx), byref(ry),
+                        byref(wx), byref(wy), byref(mask))
+        self.update_hover(rx.value, ry.value)
 
     # ---- selection helpers -------------------------------------------------
     def window_at(self, x, y):
@@ -135,126 +351,130 @@ class Snip(Gtk.Window):
         self.mouse = (x, y)
         if not self.dragging:
             self.hover = self.window_at(x, y)
-        self.queue_draw()
 
     # ---- events ------------------------------------------------------------
-    def on_motion(self, _w, ev):
-        x, y = int(ev.x), int(ev.y)
-        if self.press:
-            px, py = self.press
-            if self.dragging or abs(x - px) > DRAG_THRESHOLD or abs(y - py) > DRAG_THRESHOLD:
-                self.dragging = True
-                self.hover = None
-                self.sel = (min(px, x), min(py, y), abs(x - px) + 1, abs(y - py) + 1)
-        self.update_hover(x, y)
+    def run(self):
+        ev = XEvent()
+        self.draw()
+        while self.running:
+            X.XNextEvent(self.d, byref(ev))
+            self.handle(ev)
+            while self.running and X.XPending(self.d):  # coalesce motion before redrawing
+                X.XNextEvent(self.d, byref(ev))
+                self.handle(ev)
+            if self.running:
+                self.draw()
 
-    def on_press(self, _w, ev):
-        if ev.button == 3:
-            return self.quit()
-        if ev.button != 1:
+    def handle(self, ev):
+        t = ev.type
+        if t not in (MOTION, BUTTON_PRESS, BUTTON_RELEASE, KEY_PRESS):
             return
-        if ev.type != Gdk.EventType.BUTTON_PRESS:
-            return     # ignore the extra double/triple-click events
-        if ev.state & Gdk.ModifierType.SHIFT_MASK:
-            self.sel = self.monitor_at(ev.x, ev.y)
+        e = ev.xinput
+        x, y = e.x, e.y
+        if t == MOTION:
+            if self.press:
+                px, py = self.press
+                if self.dragging or abs(x - px) > DRAG_THRESHOLD or abs(y - py) > DRAG_THRESHOLD:
+                    self.dragging = True
+                    self.hover = None
+                    self.sel = (min(px, x), min(py, y), abs(x - px) + 1, abs(y - py) + 1)
+            self.update_hover(x, y)
+        elif t == BUTTON_PRESS:
+            if e.detail == 3:
+                return self.quit()
+            if e.detail != 1:
+                return
+            if e.state & SHIFT:
+                self.sel = self.monitor_at(x, y)
+                self.press = None
+                return
+            self.press = (x, y)
+            self.dragging = False
+        elif t == BUTTON_RELEASE:
+            if e.detail != 1 or not self.press:
+                return
+            if not self.dragging:
+                self.sel = self.window_at(x, y) or self.monitor_at(x, y)
             self.press = None
-            return self.queue_draw()
-        self.press = (int(ev.x), int(ev.y))
-        self.dragging = False
+            self.dragging = False
+        else:
+            self.on_key(e)
 
-    def on_release(self, _w, ev):
-        if ev.button != 1 or not self.press:
-            return
-        if not self.dragging:
-            self.sel = self.window_at(ev.x, ev.y) or self.monitor_at(ev.x, ev.y)
-        self.press = None
-        self.dragging = False
-        self.queue_draw()
-
-    def on_key(self, _w, ev):
-        key = Gdk.keyval_name(ev.keyval) or ""
-        ctrl = ev.state & Gdk.ModifierType.CONTROL_MASK
-        sup = ev.state & (Gdk.ModifierType.MOD4_MASK | Gdk.ModifierType.SUPER_MASK)
-        if key in ("Print", "Sys_Req") or (sup and key.lower() == "s"):
-            self.sel = (0, 0, self.W, self.H)
-            self.queue_draw()
-        elif key == "Escape":
+    def on_key(self, e):
+        key = (X.XKeysymToString(X.XLookupKeysym(byref(e), 0)) or b"").decode().lower()
+        ctrl, sup = e.state & CONTROL, e.state & MOD4
+        whole = (0, 0, self.W, self.H)
+        if key in ("print", "sys_req") or (sup and key == "s"):
+            self.sel = whole
+        elif key == "escape":
             self.quit()
-        elif key in ("Return", "KP_Enter") or (ctrl and key.lower() == "c"):
-            self.finish(self.sel or (0, 0, self.W, self.H), save=False)
-        elif ctrl and key.lower() == "s":
-            self.finish(self.sel or (0, 0, self.W, self.H), save=True)
-        elif key.lower() == "a":
-            self.sel = (0, 0, self.W, self.H)
-            self.queue_draw()
-        elif key.lower() == "m":
+        elif key in ("return", "kp_enter") or (ctrl and key == "c"):
+            self.finish(self.sel or whole, save=False)
+        elif ctrl and key == "s":
+            self.finish(self.sel or whole, save=True)
+        elif key == "a":
+            self.sel = whole
+        elif key == "m":
             self.sel = self.monitor_at(*self.mouse)
-            self.queue_draw()
 
     # ---- drawing -----------------------------------------------------------
-    def on_draw(self, _w, cr):
-        Gdk.cairo_set_source_pixbuf(cr, self.shot, 0, 0)
-        cr.paint()
+    def draw(self):
+        d, gc, W, H = self.d, self.gc, self.W, self.H
+        X.XCopyArea(d, self.dim, self.back, gc, 0, 0, W, H, 0, 0)
         focus = self.sel or self.hover
-        # dim everything outside the selection (or hovered window)
-        cr.set_fill_rule(1)  # even-odd
-        cr.rectangle(0, 0, self.W, self.H)
-        if focus:
-            cr.rectangle(*focus)
-        cr.set_source_rgba(0, 0, 0, DIM)
-        cr.fill()
         if focus:
             x, y, w, h = focus
-            cr.set_source_rgb(*ACCENT)
-            cr.set_line_width(2 if self.sel else 1)
-            if not self.sel:
-                cr.set_dash([6, 4])
-            cr.rectangle(x + 1, y + 1, w - 2, h - 2)
-            cr.stroke()
-            cr.set_dash([])
+            # undim the selection (or hovered window) and outline it
+            X.XCopyArea(d, self.bright, self.back, gc, x, y, w, h, x, y)
+            X.XSetForeground(d, gc, ACCENT)
             if self.sel:
-                self.label(cr, f"{w} × {h}", x, y)
+                X.XSetLineAttributes(d, gc, 2, 0, 1, 0)
+            else:
+                X.XSetLineAttributes(d, gc, 1, 1, 1, 0)  # LineOnOffDash
+                X.XSetDashes(d, gc, 0, b"\x06\x04", 2)
+            X.XDrawRectangle(d, self.back, gc, x + 1, y + 1, max(w - 3, 0), max(h - 3, 0))
+            if self.sel and self.font:
+                self.label(f"{w} x {h}".encode(), x, y)
+        X.XCopyArea(d, self.back, self.win, gc, 0, 0, W, H, 0, 0)
+        X.XFlush(d)
 
-    def label(self, cr, text, x, y):
-        cr.select_font_face("Sans", 0, 1)
-        cr.set_font_size(13)
-        ext = cr.text_extents(text)
-        bx = max(0, min(x, self.W - ext.width - 12))
+    def label(self, text, x, y):
+        d, gc = self.d, self.gc
+        tw = X.XTextWidth(self.font, text, len(text))
+        bx = max(0, min(x, self.W - tw - 12))
         by = y - 24 if y >= 24 else y + 4
-        cr.set_source_rgba(0, 0, 0, 0.75)
-        cr.rectangle(bx, by, ext.width + 12, 20)
-        cr.fill()
-        cr.set_source_rgb(1, 1, 1)
-        cr.move_to(bx + 6, by + 15)
-        cr.show_text(text)
+        X.XSetForeground(d, gc, 0x202020)
+        X.XFillRectangle(d, self.back, gc, bx, by, tw + 12, 20)
+        X.XSetForeground(d, gc, 0xFFFFFF)
+        X.XDrawString(d, self.back, gc, bx + 6, by + 15, text, len(text))
 
     # ---- output ------------------------------------------------------------
     def finish(self, rect, save):
         x, y, w, h = (int(v) for v in rect)
         x, y = max(0, x), max(0, y)
         w, h = min(w, self.W - x), min(h, self.H - y)
+        self.quit()
         if w < 1 or h < 1:
-            return self.quit()
-        crop = self.shot.new_subpixbuf(x, y, w, h)
-        self.hide()
+            return
+        bpl = self.bpl
+        crop = b"".join(self.shot[(y + r) * bpl + x * 4:(y + r) * bpl + (x + w) * 4]
+                        for r in range(h))
+        png = png_from_bgrx(crop, w, h)
         if save:
             os.makedirs(SAVE_DIR, exist_ok=True)
             path = os.path.join(SAVE_DIR, time.strftime("%F_%H-%M-%S") + ".png")
-            crop.savev(path, "png", [], [])
-            subprocess.Popen(["notify-send", "-t", "3000", "Screenshot saved", path])
+            with open(path, "wb") as f:
+                f.write(png)
+            notify("Screenshot saved", path)
         else:
-            ok, png = crop.save_to_bufferv("png", [], [])
-            # xclip keeps running in the background to serve the clipboard
-            p = subprocess.Popen(["xclip", "-selection", "clipboard", "-t", "image/png"],
-                                 stdin=subprocess.PIPE, start_new_session=True)
-            p.stdin.write(png)
-            p.stdin.close()
-        self.quit()
+            serve_clipboard(png)
 
     def quit(self):
-        Gtk.main_quit()
+        if self.running:
+            self.running = False
+            X.XDestroyWindow(self.d, self.win)
+            X.XCloseDisplay(self.d)  # also releases the grabs
 
 
 if __name__ == "__main__":
-    Snip()
-    Gtk.main()
+    Snip().run()
