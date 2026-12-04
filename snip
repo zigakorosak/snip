@@ -321,6 +321,8 @@ class Snip:
         self.dragging = False
         self.mouse = (0, 0)
         self.running = True
+        self.last_frame = None  # nothing drawn yet: first draw covers the whole screen
+        self.exposed = False
 
         # i3 doesn't focus override-redirect windows, so take keyboard and pointer explicitly
         for _ in range(50):
@@ -367,6 +369,8 @@ class Snip:
 
     def handle(self, ev):
         t = ev.type
+        if t == EXPOSE:
+            self.exposed = True
         if t not in (MOTION, BUTTON_PRESS, BUTTON_RELEASE, KEY_PRESS):
             return
         e = ev.xinput
@@ -418,35 +422,75 @@ class Snip:
             self.sel = self.monitor_at(*self.mouse)
 
     # ---- drawing -----------------------------------------------------------
-    def draw(self):
-        d, gc, W, H = self.d, self.gc, self.W, self.H
-        X.XCopyArea(d, self.dim, self.back, gc, 0, 0, W, H, 0, 0)
+    def frame(self):
+        """What is on screen: (focus rect, is it a selection, its label box)."""
         focus = self.sel or self.hover
-        if focus:
-            x, y, w, h = focus
-            # undim the selection (or hovered window) and outline it
-            X.XCopyArea(d, self.bright, self.back, gc, x, y, w, h, x, y)
-            X.XSetForeground(d, gc, ACCENT)
-            if self.sel:
-                X.XSetLineAttributes(d, gc, 2, 0, 1, 0)
-            else:
-                X.XSetLineAttributes(d, gc, 1, 1, 1, 0)  # LineOnOffDash
-                X.XSetDashes(d, gc, 0, b"\x06\x04", 2)
-            X.XDrawRectangle(d, self.back, gc, x + 1, y + 1, max(w - 3, 0), max(h - 3, 0))
-            if self.sel and self.font:
-                self.label(f"{w} x {h}".encode(), x, y)
-        X.XCopyArea(d, self.back, self.win, gc, 0, 0, W, H, 0, 0)
-        X.XFlush(d)
+        label = None
+        if self.sel and self.font:
+            x, y, w, h = self.sel
+            text = f"{w} x {h}".encode()
+            tw = X.XTextWidth(self.font, text, len(text))
+            label = (max(0, min(x, self.W - tw - 12)), y - 24 if y >= 24 else y + 4, tw + 12, 20, text)
+        return focus, bool(self.sel), label
 
-    def label(self, text, x, y):
-        d, gc = self.d, self.gc
-        tw = X.XTextWidth(self.font, text, len(text))
-        bx = max(0, min(x, self.W - tw - 12))
-        by = y - 24 if y >= 24 else y + 4
-        X.XSetForeground(d, gc, 0x202020)
-        X.XFillRectangle(d, self.back, gc, bx, by, tw + 12, 20)
-        X.XSetForeground(d, gc, 0xFFFFFF)
-        X.XDrawString(d, self.back, gc, bx + 6, by + 15, text, len(text))
+    def extent(self, frame):
+        """Bounding box of everything a frame draws on top of the dimmed screenshot."""
+        focus, _, label = frame
+        boxes = [label[:4]] if label else []
+        if focus:
+            boxes.append(focus)
+        if not boxes:
+            return None
+        x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
+        x1, y1 = max(b[0] + b[2] for b in boxes), max(b[1] + b[3] for b in boxes)
+        return x0, y0, x1 - x0, y1 - y0
+
+    def draw(self):
+        # Only the area that changed is recomposed in the back buffer and copied to the
+        # window; a full-screen copy on every mouse move lags on high-resolution screens.
+        d, gc, W, H = self.d, self.gc, self.W, self.H
+        frame = self.frame()
+        if frame == self.last_frame and not self.exposed:
+            return
+        if self.last_frame is None:
+            dirty = (0, 0, W, H)
+        else:
+            boxes = [b for b in (self.extent(self.last_frame), self.extent(frame)) if b]
+            if not boxes:
+                dirty = None
+            else:
+                x0, y0 = max(0, min(b[0] for b in boxes)), max(0, min(b[1] for b in boxes))
+                x1 = min(W, max(b[0] + b[2] for b in boxes))
+                y1 = min(H, max(b[1] + b[3] for b in boxes))
+                dirty = (x0, y0, x1 - x0, y1 - y0)
+        if dirty and dirty[2] > 0 and dirty[3] > 0:
+            dx, dy, dw, dh = dirty
+            X.XCopyArea(d, self.dim, self.back, gc, dx, dy, dw, dh, dx, dy)
+            focus, selected, label = frame
+            if focus:
+                x, y, w, h = focus
+                # undim the selection (or hovered window) and outline it
+                X.XCopyArea(d, self.bright, self.back, gc, x, y, w, h, x, y)
+                X.XSetForeground(d, gc, ACCENT)
+                if selected:
+                    X.XSetLineAttributes(d, gc, 2, 0, 1, 0)
+                else:
+                    X.XSetLineAttributes(d, gc, 1, 1, 1, 0)  # LineOnOffDash
+                    X.XSetDashes(d, gc, 0, b"\x06\x04", 2)
+                X.XDrawRectangle(d, self.back, gc, x + 1, y + 1, max(w - 3, 0), max(h - 3, 0))
+            if label:
+                bx, by, bw, bh, text = label
+                X.XSetForeground(d, gc, 0x202020)
+                X.XFillRectangle(d, self.back, gc, bx, by, bw, bh)
+                X.XSetForeground(d, gc, 0xFFFFFF)
+                X.XDrawString(d, self.back, gc, bx + 6, by + 15, text, len(text))
+        if self.exposed:
+            dirty, self.exposed = (0, 0, W, H), False
+        if dirty and dirty[2] > 0 and dirty[3] > 0:
+            X.XCopyArea(d, self.back, self.win, gc, *dirty, dirty[0], dirty[1])
+        self.last_frame = frame
+        # wait for the server to finish, so slow redraws don't queue up behind the mouse
+        X.XSync(d, 0)
 
     # ---- output ------------------------------------------------------------
     def finish(self, rect, save):
